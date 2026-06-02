@@ -1,15 +1,15 @@
-package com.example;
+package com.x7x7x7x7.easyBagging;
 
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 
 @ConfigGroup("example")
-public interface ExampleConfig extends Config
+public interface EasyBaggingConfig extends Config
 {
 	@ConfigItem(
-		keyName = "greeting",
-		name = "Welcome Greeting",
+		keyName = "Enable",
+		name = "Enable",
 		description = "The message to show to the user when they login"
 	)
 	default String greeting()
