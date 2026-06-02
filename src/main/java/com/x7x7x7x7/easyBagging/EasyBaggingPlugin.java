@@ -1,7 +1,5 @@
 package com.x7x7x7x7.easyBagging;
 
-import java.awt.Color;
-import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,6 +18,7 @@ import net.runelite.api.Client;
 import net.runelite.api.Item;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.gameval.InventoryID;
+import net.runelite.api.gameval.ItemID;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.PostMenuSort;
@@ -62,7 +61,7 @@ public class EasyBaggingPlugin extends Plugin
 	protected void startUp()
 	{
 		panel = injector.getInstance(PriorityPanel.class);
-		final BufferedImage icon = buildIcon();
+		final BufferedImage icon = itemManager.getImage(ItemID.LOOTING_BAG);
 		navButton = NavigationButton.builder()
 			.tooltip("Loot Bag Priority")
 			.icon(icon)
@@ -290,23 +289,6 @@ public class EasyBaggingPlugin extends Plugin
 			}
 			return true;
 		});
-	}
-
-	private static BufferedImage buildIcon()
-	{
-		BufferedImage image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
-		Graphics2D g = image.createGraphics();
-		// Bag body
-		g.setColor(new Color(139, 90, 43));
-		g.fillRoundRect(2, 5, 12, 9, 4, 4);
-		// Bag neck
-		g.setColor(new Color(101, 67, 33));
-		g.fillRoundRect(5, 3, 6, 3, 2, 2);
-		// Highlight sheen
-		g.setColor(new Color(200, 150, 80, 160));
-		g.fillRoundRect(3, 6, 4, 3, 2, 2);
-		g.dispose();
-		return image;
 	}
 
 }

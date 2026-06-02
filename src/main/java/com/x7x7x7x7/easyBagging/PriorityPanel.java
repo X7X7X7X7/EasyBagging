@@ -58,7 +58,7 @@ public class PriorityPanel extends PluginPanel
 		setLayout(new BorderLayout());
 		setBackground(ColorScheme.DARK_GRAY_COLOR);
 
-		JLabel title = new JLabel("Loot Bag Priorities");
+		JLabel title = new JLabel("Looting Bag Priorities");
 		title.setFont(FontManager.getRunescapeBoldFont());
 		title.setForeground(Color.WHITE);
 		title.setBorder(new EmptyBorder(10, 10, 8, 10));
