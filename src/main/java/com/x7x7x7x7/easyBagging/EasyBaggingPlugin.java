@@ -1,48 +1,278 @@
 package com.x7x7x7x7.easyBagging;
 
 import com.google.inject.Provides;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.inject.Inject;
+import javax.swing.SwingUtilities;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
+import net.runelite.api.Item;
+import net.runelite.api.ItemContainer;
+import net.runelite.api.gameval.InventoryID;
+import net.runelite.api.MenuEntry;
+import net.runelite.api.TileItem;
+import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.ItemDespawned;
+import net.runelite.api.events.ItemSpawned;
+import net.runelite.api.events.PostMenuSort;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.NavigationButton;
+import net.runelite.client.ui.overlay.OverlayManager;
 
 @Slf4j
 @PluginDescriptor(
-	name = "EasyBagging"
+	name = "EasyBagging",
+	description = "Prioritizes Looting Bag contents when picking up ground loot"
 )
 public class EasyBaggingPlugin extends Plugin
 {
-	@Inject
-	private Client client;
+	static final String CONFIG_KEY_ITEMS = "priorityItems";
 
-	@Inject
-	private EasyBaggingConfig config;
+	@Inject private Client client;
+	@Inject private ClientToolbar clientToolbar;
+	@Inject private ConfigManager configManager;
+	@Inject private ItemManager itemManager;
+	@Inject private OverlayManager overlayManager;
+	@Inject private EasyBaggingConfig config;
+	@Inject private EasyBaggingOverlay overlay;
+	@Inject private PriorityPanel panel;
+
+	// Synchronized set — modified on client thread, read on render thread
+	private final Set<Integer> priorityItemIds = Collections.synchronizedSet(new HashSet<>());
+	// Synchronized map — preserves insertion order for display
+	private final Map<Integer, PriorityItem> priorityItems = Collections.synchronizedMap(new LinkedHashMap<>());
+	// Ground items by world tile; ConcurrentHashMap + newKeySet for safe cross-thread iteration
+	final Map<WorldPoint, Set<Integer>> groundItems = new ConcurrentHashMap<>();
+
+	private NavigationButton navButton;
 
 	@Override
-	protected void startUp() throws Exception
+	protected void startUp()
 	{
-		log.debug("EasyBagging started!");
+		final BufferedImage icon = buildIcon();
+		navButton = NavigationButton.builder()
+			.tooltip("Loot Bag Priority")
+			.icon(icon)
+			.priority(5)
+			.panel(panel)
+			.build();
+		clientToolbar.addNavigation(navButton);
+		overlayManager.add(overlay);
+		loadSavedItems();
 	}
 
 	@Override
-	protected void shutDown() throws Exception
+	protected void shutDown()
 	{
-		log.debug("EasyBagging stopped!");
+		clientToolbar.removeNavigation(navButton);
+		overlayManager.remove(overlay);
+		groundItems.clear();
+		priorityItemIds.clear();
+		priorityItems.clear();
 	}
 
 	@Subscribe
-	public void onGameStateChanged(GameStateChanged gameStateChanged)
+	public void onItemContainerChanged(ItemContainerChanged event)
 	{
-		if (gameStateChanged.getGameState() == GameState.LOGGED_IN)
+		if (event.getContainerId() != InventoryID.LOOTING_BAG)
 		{
-			client.addChatMessage(ChatMessageType.GAMEMESSAGE, "", "EasyBagging says " + config.greeting(), null);
+			return;
 		}
+		updateLootBagItems(event.getItemContainer());
+	}
+
+	@Subscribe
+	public void onItemSpawned(ItemSpawned event)
+	{
+		TileItem item = event.getItem();
+		WorldPoint loc = event.getTile().getWorldLocation();
+		groundItems.computeIfAbsent(loc, k -> ConcurrentHashMap.newKeySet()).add(item.getId());
+	}
+
+	@Subscribe
+	public void onItemDespawned(ItemDespawned event)
+	{
+		TileItem item = event.getItem();
+		WorldPoint loc = event.getTile().getWorldLocation();
+		Set<Integer> ids = groundItems.get(loc);
+		if (ids != null)
+		{
+			ids.remove(item.getId());
+			if (ids.isEmpty())
+			{
+				groundItems.remove(loc);
+			}
+		}
+	}
+
+	@Subscribe
+	public void onGameStateChanged(GameStateChanged event)
+	{
+		if (event.getGameState() == GameState.LOADING)
+		{
+			groundItems.clear();
+		}
+	}
+
+	@Subscribe
+	public void onPostMenuSort(PostMenuSort event)
+	{
+		if (priorityItemIds.isEmpty())
+		{
+			return;
+		}
+
+		MenuEntry[] entries = client.getMenuEntries();
+		if (entries.length == 0)
+		{
+			return;
+		}
+
+		boolean anyPriority = false;
+		for (MenuEntry entry : entries)
+		{
+			if (isPriority(entry))
+			{
+				anyPriority = true;
+				break;
+			}
+		}
+		if (!anyPriority)
+		{
+			return;
+		}
+
+		// Stable sort: priority Take entries move to high indices (top of visual menu / default left-click)
+		Arrays.sort(entries, (a, b) -> Boolean.compare(isPriority(a), isPriority(b)));
+		client.setMenuEntries(entries);
+	}
+
+	boolean isPriority(MenuEntry entry)
+	{
+		return "Take".equals(entry.getOption()) && priorityItemIds.contains(entry.getIdentifier());
+	}
+
+	boolean isPriorityId(int itemId)
+	{
+		return priorityItemIds.contains(itemId);
+	}
+
+	void clearPriorityList()
+	{
+		priorityItemIds.clear();
+		priorityItems.clear();
+		configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+		panel.refresh();
+	}
+
+	Collection<PriorityItem> getPriorityItems()
+	{
+		synchronized (priorityItems)
+		{
+			return new ArrayList<>(priorityItems.values());
+		}
+	}
+
+	private void updateLootBagItems(ItemContainer container)
+	{
+		boolean changed = false;
+		for (Item item : container.getItems())
+		{
+			int id = item.getId();
+			if (id <= 0 || priorityItemIds.contains(id))
+			{
+				continue;
+			}
+			priorityItemIds.add(id);
+			String name = itemManager.getItemComposition(id).getName();
+			priorityItems.put(id, new PriorityItem(id, name, item.getQuantity()));
+			changed = true;
+		}
+		if (changed)
+		{
+			saveItems();
+			SwingUtilities.invokeLater(panel::refresh);
+		}
+	}
+
+	private void saveItems()
+	{
+		if (priorityItemIds.isEmpty())
+		{
+			configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+			return;
+		}
+		StringJoiner joiner = new StringJoiner(",");
+		synchronized (priorityItemIds)
+		{
+			for (int id : priorityItemIds)
+			{
+				joiner.add(String.valueOf(id));
+			}
+		}
+		configManager.setConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS, joiner.toString());
+	}
+
+	// Called from startUp() which runs on the client thread — item composition lookups are safe here
+	private void loadSavedItems()
+	{
+		String saved = configManager.getConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+		if (saved == null || saved.isEmpty())
+		{
+			return;
+		}
+		for (String part : saved.split(","))
+		{
+			try
+			{
+				int id = Integer.parseInt(part.trim());
+				String name = itemManager.getItemComposition(id).getName();
+				priorityItemIds.add(id);
+				priorityItems.put(id, new PriorityItem(id, name, 0));
+			}
+			catch (NumberFormatException e)
+			{
+				log.debug("Skipping invalid saved item id: {}", part);
+			}
+		}
+		SwingUtilities.invokeLater(panel::refresh);
+	}
+
+	private static BufferedImage buildIcon()
+	{
+		BufferedImage image = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+		Graphics2D g = image.createGraphics();
+		// Bag body
+		g.setColor(new Color(139, 90, 43));
+		g.fillRoundRect(2, 5, 12, 9, 4, 4);
+		// Bag neck
+		g.setColor(new Color(101, 67, 33));
+		g.fillRoundRect(5, 3, 6, 3, 2, 2);
+		// Highlight sheen
+		g.setColor(new Color(200, 150, 80, 160));
+		g.fillRoundRect(3, 6, 4, 3, 2, 2);
+		g.dispose();
+		return image;
 	}
 
 	@Provides

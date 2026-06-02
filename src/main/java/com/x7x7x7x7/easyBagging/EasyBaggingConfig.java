@@ -1,19 +1,24 @@
 package com.x7x7x7x7.easyBagging;
 
+import java.awt.Color;
+import net.runelite.client.config.Alpha;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 
-@ConfigGroup("example")
+@ConfigGroup(EasyBaggingConfig.GROUP)
 public interface EasyBaggingConfig extends Config
 {
+	String GROUP = "easybagging";
+
+	@Alpha
 	@ConfigItem(
-		keyName = "Enable",
-		name = "Enable",
-		description = "The message to show to the user when they login"
+		keyName = "highlightColor",
+		name = "Highlight Color",
+		description = "Color used to highlight priority ground items on the scene"
 	)
-	default String greeting()
+	default Color highlightColor()
 	{
-		return "Hello";
+		return new Color(0, 255, 0, 100);
 	}
 }
