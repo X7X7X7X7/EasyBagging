@@ -1,0 +1,294 @@
+package com.x7x7x7x7.easyBagging;
+
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+import javax.inject.Inject;
+import javax.swing.SwingUtilities;
+import lombok.extern.slf4j.Slf4j;
+import net.runelite.api.Client;
+import net.runelite.api.Item;
+import net.runelite.api.ItemContainer;
+import net.runelite.api.gameval.InventoryID;
+import net.runelite.api.gameval.ItemID;
+import net.runelite.api.MenuEntry;
+import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.PostMenuSort;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.NavigationButton;
+
+@Slf4j
+@PluginDescriptor(
+	name = "EasyBagging",
+	description = "Prioritizes Looting Bag contents when picking up ground loot"
+)
+public class EasyBaggingPlugin extends Plugin
+{
+	private static final String CONFIG_GROUP = "easybagging";
+	static final String CONFIG_KEY_ITEMS = "priorityItems";
+
+	@Inject private Client client;
+	@Inject private ClientThread clientThread;
+	@Inject private ClientToolbar clientToolbar;
+	@Inject private ConfigManager configManager;
+	@Inject private ItemManager itemManager;
+
+	// Created fresh on each startUp() so the Swing component re-parents cleanly on re-enable
+	private PriorityPanel panel;
+
+	// Synchronized set — modified on client thread, read on render thread; always holds canonical (unnoted) IDs
+	private final Set<Integer> priorityItemIds = Collections.synchronizedSet(new HashSet<>());
+	// Synchronized map — preserves insertion order for display; keyed by item ID
+	private final Map<Integer, PriorityItem> priorityItems = Collections.synchronizedMap(new LinkedHashMap<>());
+
+	private NavigationButton navButton;
+
+	@Override
+	protected void startUp()
+	{
+		panel = injector.getInstance(PriorityPanel.class);
+		final BufferedImage icon = itemManager.getImage(ItemID.LOOTING_BAG);
+		navButton = NavigationButton.builder()
+			.tooltip("Loot Bag Priority")
+			.icon(icon)
+			.priority(5)
+			.panel(panel)
+			.build();
+		clientToolbar.addNavigation(navButton);
+		loadSavedItems();
+	}
+
+	@Override
+	protected void shutDown()
+	{
+		clientToolbar.removeNavigation(navButton);
+		priorityItemIds.clear();
+		priorityItems.clear();
+		panel = null;
+	}
+
+	@Subscribe
+	public void onItemContainerChanged(ItemContainerChanged event)
+	{
+		if (event.getContainerId() != InventoryID.LOOTING_BAG)
+		{
+			return;
+		}
+		updateLootBagItems(event.getItemContainer());
+	}
+
+	@Subscribe
+	public void onPostMenuSort(PostMenuSort event)
+	{
+		if (priorityItemIds.isEmpty())
+		{
+			return;
+		}
+
+		MenuEntry[] entries = client.getMenuEntries();
+		if (entries.length == 0)
+		{
+			return;
+		}
+
+		boolean anyPriority = false;
+		for (MenuEntry entry : entries)
+		{
+			if (isPriority(entry))
+			{
+				anyPriority = true;
+				break;
+			}
+		}
+		if (!anyPriority)
+		{
+			return;
+		}
+
+		// Stable sort by priority rank: rank 0 (top of panel) ends up at the highest index
+		// (top of visual menu / default left-click). Non-priority entries sort to lower indices.
+		Arrays.sort(entries, (a, b) ->
+		{
+			int ai = isPriority(a) ? getPriorityRank(a.getIdentifier()) : Integer.MAX_VALUE;
+			int bi = isPriority(b) ? getPriorityRank(b.getIdentifier()) : Integer.MAX_VALUE;
+			// Reversed: lower rank value → higher sort position → top of menu
+			return Integer.compare(bi, ai);
+		});
+		client.setMenuEntries(entries);
+	}
+
+	boolean isPriority(MenuEntry entry)
+	{
+		return "Take".equals(entry.getOption()) && priorityItemIds.contains(entry.getIdentifier());
+	}
+
+	int getPriorityRank(int itemId)
+	{
+		synchronized (priorityItems)
+		{
+			int rank = 0;
+			for (int id : priorityItems.keySet())
+			{
+				if (id == itemId)
+				{
+					return rank;
+				}
+				rank++;
+			}
+		}
+		return Integer.MAX_VALUE;
+	}
+
+	void clearPriorityList()
+	{
+		priorityItemIds.clear();
+		priorityItems.clear();
+		configManager.unsetConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
+		panel.refresh();
+	}
+
+	void removeItem(int itemId)
+	{
+		priorityItemIds.remove(itemId);
+		priorityItems.remove(itemId);
+		saveItems();
+		final PriorityPanel p = panel;
+		if (p != null)
+		{
+			SwingUtilities.invokeLater(p::refresh);
+		}
+	}
+
+	void reorderItems(List<Integer> orderedIds)
+	{
+		synchronized (priorityItems)
+		{
+			Map<Integer, PriorityItem> copy = new LinkedHashMap<>(priorityItems);
+			priorityItems.clear();
+			for (int id : orderedIds)
+			{
+				PriorityItem item = copy.get(id);
+				if (item != null)
+				{
+					priorityItems.put(id, item);
+				}
+			}
+		}
+		saveItems();
+	}
+
+	Collection<PriorityItem> getPriorityItems()
+	{
+		synchronized (priorityItems)
+		{
+			return new ArrayList<>(priorityItems.values());
+		}
+	}
+
+	private void updateLootBagItems(ItemContainer container)
+	{
+		boolean changed = false;
+		for (Item item : container.getItems())
+		{
+			int id = item.getId();
+			if (id <= 0 || priorityItemIds.contains(id))
+			{
+				continue;
+			}
+			priorityItemIds.add(id);
+			String name = itemManager.getItemComposition(id).getName();
+			priorityItems.put(id, new PriorityItem(id, name));
+			changed = true;
+		}
+		if (changed)
+		{
+			saveItems();
+			final PriorityPanel p = panel;
+			if (p != null)
+			{
+				SwingUtilities.invokeLater(p::refresh);
+			}
+		}
+	}
+
+	private void saveItems()
+	{
+		synchronized (priorityItems)
+		{
+			if (priorityItems.isEmpty())
+			{
+				configManager.unsetConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
+				return;
+			}
+			StringJoiner joiner = new StringJoiner(",");
+			for (int id : priorityItems.keySet())
+			{
+				joiner.add(String.valueOf(id));
+			}
+			configManager.setConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS, joiner.toString());
+		}
+	}
+
+	// startUp() is called on the EDT — parse IDs here, defer getItemComposition to the client thread
+	private void loadSavedItems()
+	{
+		String saved = configManager.getConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
+		if (saved == null || saved.isEmpty())
+		{
+			return;
+		}
+
+		List<Integer> ids = new ArrayList<>();
+		for (String part : saved.split(","))
+		{
+			try
+			{
+				ids.add(Integer.parseInt(part.trim()));
+			}
+			catch (NumberFormatException e)
+			{
+				log.debug("Skipping invalid saved item id: {}", part);
+			}
+		}
+
+		if (ids.isEmpty())
+		{
+			return;
+		}
+
+		priorityItemIds.addAll(ids);
+
+		clientThread.invokeLater(() ->
+		{
+			for (int id : ids)
+			{
+				if (!priorityItems.containsKey(id))
+				{
+					String name = itemManager.getItemComposition(id).getName();
+					priorityItems.put(id, new PriorityItem(id, name));
+				}
+			}
+			final PriorityPanel p = panel;
+			if (p != null)
+			{
+				SwingUtilities.invokeLater(p::refresh);
+			}
+			return true;
+		});
+	}
+
+}
