@@ -55,7 +55,9 @@ public class EasyBaggingPlugin extends Plugin
 	@Inject private OverlayManager overlayManager;
 	@Inject private EasyBaggingConfig config;
 	@Inject private EasyBaggingOverlay overlay;
-	@Inject private PriorityPanel panel;
+
+	// Created fresh on each startUp() so the Swing component re-parents cleanly on re-enable
+	private PriorityPanel panel;
 
 	// Synchronized set — modified on client thread, read on render thread
 	private final Set<Integer> priorityItemIds = Collections.synchronizedSet(new HashSet<>());
@@ -69,6 +71,7 @@ public class EasyBaggingPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
+		panel = injector.getInstance(PriorityPanel.class);
 		final BufferedImage icon = buildIcon();
 		navButton = NavigationButton.builder()
 			.tooltip("Loot Bag Priority")
@@ -89,6 +92,7 @@ public class EasyBaggingPlugin extends Plugin
 		groundItems.clear();
 		priorityItemIds.clear();
 		priorityItems.clear();
+		panel = null;
 	}
 
 	@Subscribe
@@ -211,7 +215,11 @@ public class EasyBaggingPlugin extends Plugin
 		if (changed)
 		{
 			saveItems();
-			SwingUtilities.invokeLater(panel::refresh);
+			final PriorityPanel p = panel;
+			if (p != null)
+			{
+				SwingUtilities.invokeLater(p::refresh);
+			}
 		}
 	}
 
@@ -255,7 +263,11 @@ public class EasyBaggingPlugin extends Plugin
 				log.debug("Skipping invalid saved item id: {}", part);
 			}
 		}
-		SwingUtilities.invokeLater(panel::refresh);
+		final PriorityPanel p = panel;
+		if (p != null)
+		{
+			SwingUtilities.invokeLater(p::refresh);
+		}
 	}
 
 	private static BufferedImage buildIcon()
