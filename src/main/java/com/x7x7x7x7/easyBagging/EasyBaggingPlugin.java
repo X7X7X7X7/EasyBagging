@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
@@ -30,6 +31,7 @@ import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.events.ItemDespawned;
 import net.runelite.api.events.ItemSpawned;
 import net.runelite.api.events.PostMenuSort;
+import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.game.ItemManager;
@@ -49,6 +51,7 @@ public class EasyBaggingPlugin extends Plugin
 	static final String CONFIG_KEY_ITEMS = "priorityItems";
 
 	@Inject private Client client;
+	@Inject private ClientThread clientThread;
 	@Inject private ClientToolbar clientToolbar;
 	@Inject private ConfigManager configManager;
 	@Inject private ItemManager itemManager;
@@ -241,7 +244,7 @@ public class EasyBaggingPlugin extends Plugin
 		configManager.setConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS, joiner.toString());
 	}
 
-	// Called from startUp() which runs on the client thread — item composition lookups are safe here
+	// startUp() is called on the EDT — parse IDs here, defer getItemComposition to the client thread
 	private void loadSavedItems()
 	{
 		String saved = configManager.getConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
@@ -249,25 +252,45 @@ public class EasyBaggingPlugin extends Plugin
 		{
 			return;
 		}
+
+		List<Integer> ids = new ArrayList<>();
 		for (String part : saved.split(","))
 		{
 			try
 			{
-				int id = Integer.parseInt(part.trim());
-				String name = itemManager.getItemComposition(id).getName();
-				priorityItemIds.add(id);
-				priorityItems.put(id, new PriorityItem(id, name, 0));
+				ids.add(Integer.parseInt(part.trim()));
 			}
 			catch (NumberFormatException e)
 			{
 				log.debug("Skipping invalid saved item id: {}", part);
 			}
 		}
-		final PriorityPanel p = panel;
-		if (p != null)
+
+		if (ids.isEmpty())
 		{
-			SwingUtilities.invokeLater(p::refresh);
+			return;
 		}
+
+		// Register IDs immediately so menu reordering and overlay work before names resolve
+		priorityItemIds.addAll(ids);
+
+		clientThread.invokeLater(() ->
+		{
+			for (int id : ids)
+			{
+				if (!priorityItems.containsKey(id))
+				{
+					String name = itemManager.getItemComposition(id).getName();
+					priorityItems.put(id, new PriorityItem(id, name, 0));
+				}
+			}
+			final PriorityPanel p = panel;
+			if (p != null)
+			{
+				SwingUtilities.invokeLater(p::refresh);
+			}
+			return true;
+		});
 	}
 
 	private static BufferedImage buildIcon()
