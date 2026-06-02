@@ -21,4 +21,5 @@ public interface EasyBaggingConfig extends Config
 	{
 		return new Color(0, 255, 0, 100);
 	}
+
 }

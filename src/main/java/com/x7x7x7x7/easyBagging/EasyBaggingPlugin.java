@@ -21,6 +21,7 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.Item;
+import net.runelite.api.ItemComposition;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.MenuEntry;
@@ -62,12 +63,14 @@ public class EasyBaggingPlugin extends Plugin
 	// Created fresh on each startUp() so the Swing component re-parents cleanly on re-enable
 	private PriorityPanel panel;
 
-	// Synchronized set — modified on client thread, read on render thread
+	// Synchronized set — modified on client thread, read on render thread; always holds canonical (unnoted) IDs
 	private final Set<Integer> priorityItemIds = Collections.synchronizedSet(new HashSet<>());
-	// Synchronized map — preserves insertion order for display
+	// Synchronized map — preserves insertion order for display; keyed by canonical (unnoted) ID
 	private final Map<Integer, PriorityItem> priorityItems = Collections.synchronizedMap(new LinkedHashMap<>());
 	// Ground items by world tile; ConcurrentHashMap + newKeySet for safe cross-thread iteration
 	final Map<WorldPoint, Set<Integer>> groundItems = new ConcurrentHashMap<>();
+	// Maps any item ID (noted or unnoted) → its canonical unnoted ID; populated on client thread, read-safe from any thread
+	private final Map<Integer, Integer> canonicalMap = new ConcurrentHashMap<>();
 
 	private NavigationButton navButton;
 
@@ -95,6 +98,7 @@ public class EasyBaggingPlugin extends Plugin
 		groundItems.clear();
 		priorityItemIds.clear();
 		priorityItems.clear();
+		canonicalMap.clear();
 		panel = null;
 	}
 
@@ -169,27 +173,96 @@ public class EasyBaggingPlugin extends Plugin
 			return;
 		}
 
-		// Stable sort: priority Take entries move to high indices (top of visual menu / default left-click)
-		Arrays.sort(entries, (a, b) -> Boolean.compare(isPriority(a), isPriority(b)));
+		// Stable sort by priority rank: rank 0 (top of panel) ends up at the highest index
+		// (top of visual menu / default left-click). Non-priority entries sort to lower indices.
+		Arrays.sort(entries, (a, b) ->
+		{
+			int ai = isPriority(a) ? getPriorityRank(a.getIdentifier()) : Integer.MAX_VALUE;
+			int bi = isPriority(b) ? getPriorityRank(b.getIdentifier()) : Integer.MAX_VALUE;
+			// Reversed: lower rank value → higher sort position → top of menu
+			return Integer.compare(bi, ai);
+		});
 		client.setMenuEntries(entries);
 	}
 
 	boolean isPriority(MenuEntry entry)
 	{
-		return "Take".equals(entry.getOption()) && priorityItemIds.contains(entry.getIdentifier());
+		return "Take".equals(entry.getOption()) && priorityItemIds.contains(canonicalize(entry.getIdentifier()));
 	}
 
 	boolean isPriorityId(int itemId)
 	{
-		return priorityItemIds.contains(itemId);
+		return priorityItemIds.contains(canonicalize(itemId));
+	}
+
+	int getPriorityRank(int itemId)
+	{
+		int canonicalId = canonicalize(itemId);
+		synchronized (priorityItems)
+		{
+			int rank = 0;
+			for (int id : priorityItems.keySet())
+			{
+				if (id == canonicalId)
+				{
+					return rank;
+				}
+				rank++;
+			}
+		}
+		return Integer.MAX_VALUE;
 	}
 
 	void clearPriorityList()
 	{
 		priorityItemIds.clear();
 		priorityItems.clear();
+		canonicalMap.clear();
 		configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
 		panel.refresh();
+	}
+
+	// Safe to call from any thread — reads canonicalMap (ConcurrentHashMap)
+	private int canonicalize(int itemId)
+	{
+		return canonicalMap.getOrDefault(itemId, itemId);
+	}
+
+	// Must only be called on the client thread
+	private int toCanonicalId(int itemId)
+	{
+		ItemComposition comp = itemManager.getItemComposition(itemId);
+		return comp.getNote() != -1 ? comp.getLinkedNoteId() : itemId;
+	}
+
+	void removeItem(int itemId)
+	{
+		priorityItemIds.remove(itemId);
+		priorityItems.remove(itemId);
+		saveItems();
+		final PriorityPanel p = panel;
+		if (p != null)
+		{
+			SwingUtilities.invokeLater(p::refresh);
+		}
+	}
+
+	void reorderItems(List<Integer> orderedIds)
+	{
+		synchronized (priorityItems)
+		{
+			Map<Integer, PriorityItem> copy = new LinkedHashMap<>(priorityItems);
+			priorityItems.clear();
+			for (int id : orderedIds)
+			{
+				PriorityItem item = copy.get(id);
+				if (item != null)
+				{
+					priorityItems.put(id, item);
+				}
+			}
+		}
+		saveItems();
 	}
 
 	Collection<PriorityItem> getPriorityItems()
@@ -228,20 +301,20 @@ public class EasyBaggingPlugin extends Plugin
 
 	private void saveItems()
 	{
-		if (priorityItemIds.isEmpty())
+		synchronized (priorityItems)
 		{
-			configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
-			return;
-		}
-		StringJoiner joiner = new StringJoiner(",");
-		synchronized (priorityItemIds)
-		{
-			for (int id : priorityItemIds)
+			if (priorityItems.isEmpty())
+			{
+				configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+				return;
+			}
+			StringJoiner joiner = new StringJoiner(",");
+			for (int id : priorityItems.keySet())
 			{
 				joiner.add(String.valueOf(id));
 			}
+			configManager.setConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS, joiner.toString());
 		}
-		configManager.setConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS, joiner.toString());
 	}
 
 	// startUp() is called on the EDT — parse IDs here, defer getItemComposition to the client thread
