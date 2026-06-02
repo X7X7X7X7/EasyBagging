@@ -1,6 +1,5 @@
 package com.x7x7x7x7.easyBagging;
 
-import com.google.inject.Provides;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
@@ -14,23 +13,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
-import net.runelite.api.GameState;
 import net.runelite.api.Item;
-import net.runelite.api.ItemComposition;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.MenuEntry;
-import net.runelite.api.TileItem;
-import net.runelite.api.coords.WorldPoint;
-import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.ItemContainerChanged;
-import net.runelite.api.events.ItemDespawned;
-import net.runelite.api.events.ItemSpawned;
 import net.runelite.api.events.PostMenuSort;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
@@ -40,7 +31,6 @@ import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
-import net.runelite.client.ui.overlay.OverlayManager;
 
 @Slf4j
 @PluginDescriptor(
@@ -49,6 +39,7 @@ import net.runelite.client.ui.overlay.OverlayManager;
 )
 public class EasyBaggingPlugin extends Plugin
 {
+	private static final String CONFIG_GROUP = "easybagging";
 	static final String CONFIG_KEY_ITEMS = "priorityItems";
 
 	@Inject private Client client;
@@ -56,21 +47,14 @@ public class EasyBaggingPlugin extends Plugin
 	@Inject private ClientToolbar clientToolbar;
 	@Inject private ConfigManager configManager;
 	@Inject private ItemManager itemManager;
-	@Inject private OverlayManager overlayManager;
-	@Inject private EasyBaggingConfig config;
-	@Inject private EasyBaggingOverlay overlay;
 
 	// Created fresh on each startUp() so the Swing component re-parents cleanly on re-enable
 	private PriorityPanel panel;
 
 	// Synchronized set — modified on client thread, read on render thread; always holds canonical (unnoted) IDs
 	private final Set<Integer> priorityItemIds = Collections.synchronizedSet(new HashSet<>());
-	// Synchronized map — preserves insertion order for display; keyed by canonical (unnoted) ID
+	// Synchronized map — preserves insertion order for display; keyed by item ID
 	private final Map<Integer, PriorityItem> priorityItems = Collections.synchronizedMap(new LinkedHashMap<>());
-	// Ground items by world tile; ConcurrentHashMap + newKeySet for safe cross-thread iteration
-	final Map<WorldPoint, Set<Integer>> groundItems = new ConcurrentHashMap<>();
-	// Maps any item ID (noted or unnoted) → its canonical unnoted ID; populated on client thread, read-safe from any thread
-	private final Map<Integer, Integer> canonicalMap = new ConcurrentHashMap<>();
 
 	private NavigationButton navButton;
 
@@ -86,7 +70,6 @@ public class EasyBaggingPlugin extends Plugin
 			.panel(panel)
 			.build();
 		clientToolbar.addNavigation(navButton);
-		overlayManager.add(overlay);
 		loadSavedItems();
 	}
 
@@ -94,11 +77,8 @@ public class EasyBaggingPlugin extends Plugin
 	protected void shutDown()
 	{
 		clientToolbar.removeNavigation(navButton);
-		overlayManager.remove(overlay);
-		groundItems.clear();
 		priorityItemIds.clear();
 		priorityItems.clear();
-		canonicalMap.clear();
 		panel = null;
 	}
 
@@ -110,39 +90,6 @@ public class EasyBaggingPlugin extends Plugin
 			return;
 		}
 		updateLootBagItems(event.getItemContainer());
-	}
-
-	@Subscribe
-	public void onItemSpawned(ItemSpawned event)
-	{
-		TileItem item = event.getItem();
-		WorldPoint loc = event.getTile().getWorldLocation();
-		groundItems.computeIfAbsent(loc, k -> ConcurrentHashMap.newKeySet()).add(item.getId());
-	}
-
-	@Subscribe
-	public void onItemDespawned(ItemDespawned event)
-	{
-		TileItem item = event.getItem();
-		WorldPoint loc = event.getTile().getWorldLocation();
-		Set<Integer> ids = groundItems.get(loc);
-		if (ids != null)
-		{
-			ids.remove(item.getId());
-			if (ids.isEmpty())
-			{
-				groundItems.remove(loc);
-			}
-		}
-	}
-
-	@Subscribe
-	public void onGameStateChanged(GameStateChanged event)
-	{
-		if (event.getGameState() == GameState.LOADING)
-		{
-			groundItems.clear();
-		}
 	}
 
 	@Subscribe
@@ -187,23 +134,17 @@ public class EasyBaggingPlugin extends Plugin
 
 	boolean isPriority(MenuEntry entry)
 	{
-		return "Take".equals(entry.getOption()) && priorityItemIds.contains(canonicalize(entry.getIdentifier()));
-	}
-
-	boolean isPriorityId(int itemId)
-	{
-		return priorityItemIds.contains(canonicalize(itemId));
+		return "Take".equals(entry.getOption()) && priorityItemIds.contains(entry.getIdentifier());
 	}
 
 	int getPriorityRank(int itemId)
 	{
-		int canonicalId = canonicalize(itemId);
 		synchronized (priorityItems)
 		{
 			int rank = 0;
 			for (int id : priorityItems.keySet())
 			{
-				if (id == canonicalId)
+				if (id == itemId)
 				{
 					return rank;
 				}
@@ -217,22 +158,8 @@ public class EasyBaggingPlugin extends Plugin
 	{
 		priorityItemIds.clear();
 		priorityItems.clear();
-		canonicalMap.clear();
-		configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+		configManager.unsetConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
 		panel.refresh();
-	}
-
-	// Safe to call from any thread — reads canonicalMap (ConcurrentHashMap)
-	private int canonicalize(int itemId)
-	{
-		return canonicalMap.getOrDefault(itemId, itemId);
-	}
-
-	// Must only be called on the client thread
-	private int toCanonicalId(int itemId)
-	{
-		ItemComposition comp = itemManager.getItemComposition(itemId);
-		return comp.getNote() != -1 ? comp.getLinkedNoteId() : itemId;
 	}
 
 	void removeItem(int itemId)
@@ -285,7 +212,7 @@ public class EasyBaggingPlugin extends Plugin
 			}
 			priorityItemIds.add(id);
 			String name = itemManager.getItemComposition(id).getName();
-			priorityItems.put(id, new PriorityItem(id, name, item.getQuantity()));
+			priorityItems.put(id, new PriorityItem(id, name));
 			changed = true;
 		}
 		if (changed)
@@ -305,7 +232,7 @@ public class EasyBaggingPlugin extends Plugin
 		{
 			if (priorityItems.isEmpty())
 			{
-				configManager.unsetConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+				configManager.unsetConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
 				return;
 			}
 			StringJoiner joiner = new StringJoiner(",");
@@ -313,14 +240,14 @@ public class EasyBaggingPlugin extends Plugin
 			{
 				joiner.add(String.valueOf(id));
 			}
-			configManager.setConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS, joiner.toString());
+			configManager.setConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS, joiner.toString());
 		}
 	}
 
 	// startUp() is called on the EDT — parse IDs here, defer getItemComposition to the client thread
 	private void loadSavedItems()
 	{
-		String saved = configManager.getConfiguration(EasyBaggingConfig.GROUP, CONFIG_KEY_ITEMS);
+		String saved = configManager.getConfiguration(CONFIG_GROUP, CONFIG_KEY_ITEMS);
 		if (saved == null || saved.isEmpty())
 		{
 			return;
@@ -344,7 +271,6 @@ public class EasyBaggingPlugin extends Plugin
 			return;
 		}
 
-		// Register IDs immediately so menu reordering and overlay work before names resolve
 		priorityItemIds.addAll(ids);
 
 		clientThread.invokeLater(() ->
@@ -354,7 +280,7 @@ public class EasyBaggingPlugin extends Plugin
 				if (!priorityItems.containsKey(id))
 				{
 					String name = itemManager.getItemComposition(id).getName();
-					priorityItems.put(id, new PriorityItem(id, name, 0));
+					priorityItems.put(id, new PriorityItem(id, name));
 				}
 			}
 			final PriorityPanel p = panel;
@@ -383,9 +309,4 @@ public class EasyBaggingPlugin extends Plugin
 		return image;
 	}
 
-	@Provides
-	EasyBaggingConfig provideConfig(ConfigManager configManager)
-	{
-		return configManager.getConfig(EasyBaggingConfig.class);
-	}
 }

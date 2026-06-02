@@ -7,12 +7,10 @@ public class PriorityItem
 {
 	private final int itemId;
 	private final String name;
-	private int quantity;
 
-	public PriorityItem(int itemId, String name, int quantity)
+	public PriorityItem(int itemId, String name)
 	{
 		this.itemId = itemId;
 		this.name = name;
-		this.quantity = quantity;
 	}
 }
