@@ -5,6 +5,7 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
 import java.awt.Dimension;
+import java.awt.Font;
 import java.awt.Rectangle;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
@@ -32,8 +33,24 @@ public class PriorityPanel extends PluginPanel
 	private final JPanel itemListPanel = new JPanel();
 	private final JLabel emptyLabel = new JLabel("<html><center>Open your Looting Bag<br>to populate this list.</center></html>");
 
-	// Index of the row currently being dragged; -1 when idle
-	private int dragIndex = -1;
+	// Drag state
+	private int dragSourceIndex = -1;
+	private int dropTargetIndex = -1;
+	// Bounds cached on first drag event so hit-testing stays stable while the drop line moves
+	private Rectangle[] itemBoundsAtDragStart = null;
+
+	// Thin amber line that shows the insertion point during drag
+	private final JPanel dropLine = buildDropLine();
+
+	private static JPanel buildDropLine()
+	{
+		JPanel line = new JPanel();
+		line.setBackground(new Color(200, 150, 60));
+		line.setMaximumSize(new Dimension(Integer.MAX_VALUE, 2));
+		line.setPreferredSize(new Dimension(0, 2));
+		line.setMinimumSize(new Dimension(0, 2));
+		return line;
+	}
 
 	public PriorityPanel()
 	{
@@ -87,9 +104,10 @@ public class PriorityPanel extends PluginPanel
 		}
 		else
 		{
+			int index = 1;
 			for (PriorityItem item : items)
 			{
-				itemListPanel.add(buildItemRow(item));
+				itemListPanel.add(buildItemRow(item, index++));
 			}
 		}
 
@@ -97,21 +115,33 @@ public class PriorityPanel extends PluginPanel
 		itemListPanel.repaint();
 	}
 
-	private JPanel buildItemRow(PriorityItem item)
+	private static final Color ROW_BG = ColorScheme.DARKER_GRAY_COLOR;
+	private static final Color ROW_HOVER_BG = new Color(65, 65, 65);
+	private static final Color DELETE_HOVER = new Color(200, 80, 80);
+
+	private JPanel buildItemRow(PriorityItem item, int rank)
 	{
 		JPanel row = new JPanel(new BorderLayout());
-		row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+		row.setBackground(ROW_BG);
 		row.setBorder(BorderFactory.createCompoundBorder(
-			new EmptyBorder(1, 0, 1, 0),
+			new EmptyBorder(2, 0, 2, 0),
 			new EmptyBorder(6, 8, 6, 8)
 		));
-		row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 32));
+		row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 38));
 		row.putClientProperty("itemId", item.getItemId());
 
-		JLabel handleLabel = new JLabel("≡");
-		handleLabel.setForeground(ColorScheme.MEDIUM_GRAY_COLOR);
-		handleLabel.setFont(FontManager.getRunescapeSmallFont());
-		handleLabel.setBorder(new EmptyBorder(0, 0, 0, 6));
+		// Rank number — no fixed width so two-digit numbers render fully
+		JLabel rankLabel = new JLabel(String.valueOf(rank));
+		rankLabel.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		rankLabel.setFont(FontManager.getRunescapeSmallFont());
+		rankLabel.setBorder(new EmptyBorder(0, 0, 0, 6));
+		rankLabel.setHorizontalAlignment(JLabel.RIGHT);
+
+		// Drag handle — Dialog font renders the braille grip dots correctly
+		JLabel handleLabel = new JLabel("⠿");
+		handleLabel.setForeground(new Color(100, 100, 100));
+		handleLabel.setFont(new Font("Dialog", Font.PLAIN, 14));
+		handleLabel.setBorder(new EmptyBorder(0, 0, 0, 7));
 		handleLabel.setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
 
 		JLabel nameLabel = new JLabel(item.getName());
@@ -119,49 +149,74 @@ public class PriorityPanel extends PluginPanel
 		nameLabel.setFont(FontManager.getRunescapeSmallFont());
 
 		JButton deleteButton = new JButton("×");
-		deleteButton.setForeground(ColorScheme.MEDIUM_GRAY_COLOR);
+		deleteButton.setForeground(new Color(120, 120, 120));
 		deleteButton.setBackground(null);
-		deleteButton.setBorder(BorderFactory.createEmptyBorder(0, 4, 0, 0));
+		deleteButton.setBorder(BorderFactory.createEmptyBorder(0, 6, 0, 0));
 		deleteButton.setFocusPainted(false);
 		deleteButton.setContentAreaFilled(false);
 		deleteButton.setBorderPainted(false);
-		deleteButton.setFont(FontManager.getRunescapeSmallFont());
+		deleteButton.setFont(new Font("Dialog", Font.BOLD, 14));
 		deleteButton.setCursor(Cursor.getPredefinedCursor(Cursor.DEFAULT_CURSOR));
 		deleteButton.addMouseListener(new MouseAdapter()
 		{
 			@Override
 			public void mouseEntered(MouseEvent e)
 			{
-				deleteButton.setForeground(new Color(200, 80, 80));
+				deleteButton.setForeground(DELETE_HOVER);
 			}
 
 			@Override
 			public void mouseExited(MouseEvent e)
 			{
-				deleteButton.setForeground(ColorScheme.MEDIUM_GRAY_COLOR);
+				deleteButton.setForeground(new Color(120, 120, 120));
 			}
 		});
 		deleteButton.addActionListener(e -> plugin.removeItem(item.getItemId()));
 
 		JPanel leftPanel = new JPanel(new BorderLayout());
-		leftPanel.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-		leftPanel.add(handleLabel, BorderLayout.WEST);
-		leftPanel.add(nameLabel, BorderLayout.CENTER);
+		leftPanel.setBackground(ROW_BG);
+		leftPanel.add(rankLabel, BorderLayout.WEST);
+		leftPanel.add(handleLabel, BorderLayout.CENTER);
 
-		row.add(leftPanel, BorderLayout.CENTER);
+		JPanel centerPanel = new JPanel(new BorderLayout());
+		centerPanel.setBackground(ROW_BG);
+		centerPanel.add(leftPanel, BorderLayout.WEST);
+		centerPanel.add(nameLabel, BorderLayout.CENTER);
+
+		row.add(centerPanel, BorderLayout.CENTER);
 		row.add(deleteButton, BorderLayout.EAST);
 
+		MouseAdapter hoverHighlight = new MouseAdapter()
+		{
+			@Override
+			public void mouseEntered(MouseEvent e)
+			{
+				row.setBackground(ROW_HOVER_BG);
+				leftPanel.setBackground(ROW_HOVER_BG);
+				centerPanel.setBackground(ROW_HOVER_BG);
+			}
+
+			@Override
+			public void mouseExited(MouseEvent e)
+			{
+				row.setBackground(ROW_BG);
+				leftPanel.setBackground(ROW_BG);
+				centerPanel.setBackground(ROW_BG);
+			}
+		};
+
 		DragHandler dragHandler = new DragHandler();
-		for (Component c : new Component[]{row, leftPanel, handleLabel, nameLabel})
+		for (Component c : new Component[]{row, leftPanel, centerPanel, handleLabel, nameLabel, rankLabel})
 		{
 			c.addMouseListener(dragHandler);
 			c.addMouseMotionListener(dragHandler);
+			c.addMouseListener(hoverHighlight);
 		}
 
 		return row;
 	}
 
-	// Walk up from comp to find its direct-child-of-itemListPanel ancestor, then return its index.
+	// Walk up to the direct child of itemListPanel, skipping the dropLine, and return its 0-based item index.
 	private int getRowIndex(Component comp)
 	{
 		Component c = comp;
@@ -169,32 +224,25 @@ public class PriorityPanel extends PluginPanel
 		{
 			c = c.getParent();
 		}
-		if (c == null)
+		if (c == null || c == dropLine)
 		{
 			return -1;
 		}
+		int idx = 0;
 		for (int i = 0; i < itemListPanel.getComponentCount(); i++)
 		{
-			if (itemListPanel.getComponent(i) == c)
+			Component panel = itemListPanel.getComponent(i);
+			if (panel == dropLine)
 			{
-				return i;
+				continue;
 			}
+			if (panel == c)
+			{
+				return idx;
+			}
+			idx++;
 		}
 		return -1;
-	}
-
-	private int getIndexForY(int panelY)
-	{
-		int count = itemListPanel.getComponentCount();
-		for (int i = 0; i < count; i++)
-		{
-			Rectangle bounds = itemListPanel.getComponent(i).getBounds();
-			if (panelY < bounds.y + bounds.height / 2)
-			{
-				return i;
-			}
-		}
-		return count - 1;
 	}
 
 	private void commitOrder()
@@ -203,6 +251,10 @@ public class PriorityPanel extends PluginPanel
 		for (int i = 0; i < itemListPanel.getComponentCount(); i++)
 		{
 			Component c = itemListPanel.getComponent(i);
+			if (c == dropLine)
+			{
+				continue;
+			}
 			if (c instanceof JPanel)
 			{
 				Object id = ((JPanel) c).getClientProperty("itemId");
@@ -213,35 +265,56 @@ public class PriorityPanel extends PluginPanel
 			}
 		}
 		plugin.reorderItems(orderedIds);
+		refresh();
 	}
 
 	private class DragHandler extends MouseAdapter
 	{
-		private boolean dragging = false;
-
 		@Override
 		public void mousePressed(MouseEvent e)
 		{
-			dragIndex = getRowIndex((Component) e.getSource());
-			dragging = false;
+			dragSourceIndex = getRowIndex((Component) e.getSource());
+			dropTargetIndex = dragSourceIndex;
+			itemBoundsAtDragStart = null;
 		}
 
 		@Override
 		public void mouseDragged(MouseEvent e)
 		{
-			if (dragIndex < 0)
+			if (dragSourceIndex < 0)
 			{
 				return;
 			}
-			dragging = true;
-			int panelY = SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), itemListPanel).y;
-			int targetIndex = getIndexForY(panelY);
-			if (targetIndex != dragIndex && targetIndex >= 0 && targetIndex < itemListPanel.getComponentCount())
+
+			// Cache bounds once before the drop line is inserted so hit-testing stays stable
+			if (itemBoundsAtDragStart == null)
 			{
-				Component comp = itemListPanel.getComponent(dragIndex);
-				itemListPanel.remove(dragIndex);
-				itemListPanel.add(comp, targetIndex);
-				dragIndex = targetIndex;
+				int count = itemListPanel.getComponentCount();
+				itemBoundsAtDragStart = new Rectangle[count];
+				for (int i = 0; i < count; i++)
+				{
+					itemBoundsAtDragStart[i] = new Rectangle(itemListPanel.getComponent(i).getBounds());
+				}
+			}
+
+			int panelY = SwingUtilities.convertPoint((Component) e.getSource(), e.getPoint(), itemListPanel).y;
+
+			// Find insertion point using the stable cached bounds
+			int newTarget = itemBoundsAtDragStart.length;
+			for (int i = 0; i < itemBoundsAtDragStart.length; i++)
+			{
+				if (panelY < itemBoundsAtDragStart[i].y + itemBoundsAtDragStart[i].height / 2)
+				{
+					newTarget = i;
+					break;
+				}
+			}
+
+			if (newTarget != dropTargetIndex)
+			{
+				dropTargetIndex = newTarget;
+				itemListPanel.remove(dropLine);
+				itemListPanel.add(dropLine, Math.min(dropTargetIndex, itemListPanel.getComponentCount()));
 				itemListPanel.revalidate();
 				itemListPanel.repaint();
 			}
@@ -250,12 +323,29 @@ public class PriorityPanel extends PluginPanel
 		@Override
 		public void mouseReleased(MouseEvent e)
 		{
-			if (dragging)
+			itemListPanel.remove(dropLine);
+
+			if (dragSourceIndex >= 0 && itemBoundsAtDragStart != null)
 			{
+				int n = itemListPanel.getComponentCount();
+				// Adjust for the removal of the source item shifting indices
+				int insertAt = dragSourceIndex < dropTargetIndex ? dropTargetIndex - 1 : dropTargetIndex;
+				insertAt = Math.max(0, Math.min(insertAt, n - 1));
+
+				if (insertAt != dragSourceIndex)
+				{
+					Component comp = itemListPanel.getComponent(dragSourceIndex);
+					itemListPanel.remove(dragSourceIndex);
+					itemListPanel.add(comp, insertAt);
+				}
 				commitOrder();
 			}
-			dragIndex = -1;
-			dragging = false;
+
+			dragSourceIndex = -1;
+			dropTargetIndex = -1;
+			itemBoundsAtDragStart = null;
+			itemListPanel.revalidate();
+			itemListPanel.repaint();
 		}
 	}
 }
